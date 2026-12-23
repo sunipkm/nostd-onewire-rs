@@ -26,20 +26,21 @@ pub(crate) const CONFIG_1WS_BIT: u8 = 1 << 3; // 1-Wire Speed (1WS) bit
 
 /// Chip-variant marker types for [`Ds2484`].
 ///
-/// Parameterizing [`Ds2484<I, D, V>`](Ds2484) with a zero-sized marker lets
-/// compatible bridge variants share the common 1-Wire implementation while
-/// rejecting unsupported registers at compile time.
+/// Parameterizing [`Ds2484<I, D, V>`](Ds2484) with a zero-sized marker lets a
+/// single program instantiate both [`Ds2484`] and [`Ds2482`](crate::Ds2482)
+/// bridges concurrently while rejecting unsupported registers at compile time.
 pub mod variant {
     mod private {
         pub trait Sealed {}
         impl Sealed for super::Ds2484 {}
+        impl Sealed for super::Ds2482 {}
     }
 
     /// Sealed trait describing chip-specific register properties for a bridge
-    /// variant.
+    /// variant ([`Ds2484`] or [`Ds2482`]).
     pub trait ChipVariant: private::Sealed {
-        /// Bitmask of valid lower-nibble configuration bits (`0x0f` for
-        /// DS2484).
+        /// Bitmask of valid lower-nibble configuration bits (`0x0f` for DS2484;
+        /// `0x0d` for DS2482-100 where bit 1 is reserved `0`).
         const CONFIG_MASK: u8;
     }
 
@@ -47,18 +48,29 @@ pub mod variant {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Ds2484;
 
+    /// Marker type for the Analog Devices DS2482-100 bridge.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Ds2482;
+
     impl ChipVariant for Ds2484 {
         const CONFIG_MASK: u8 = 0x0f;
     }
+
+    impl ChipVariant for Ds2482 {
+        const CONFIG_MASK: u8 = 0x0d;
+    }
 }
 
-/// A DS2484 (or compatible variant) I2C to 1-Wire bridge device.
+/// A DS2484 (or compatible variant such as [`Ds2482`](crate::Ds2482)) I2C to
+/// 1-Wire bridge device.
 ///
 /// Takes ownership of an I2C bus (implementing [`I2c`](embedded_hal::i2c::I2c)
 /// trait) and a timer object implementing the
 /// [`DelayNs`](embedded_hal::delay::DelayNs) trait.
 ///
-/// The chip-variant marker `V` defaults to [`variant::Ds2484`].
+/// The chip-variant marker `V` defaults to [`variant::Ds2484`]. Use
+/// [`Ds2482Builder`] to construct a [`Ds2482`](crate::Ds2482)
+/// (`Ds2484<I, D, variant::Ds2482>`) instance.
 pub struct Ds2484<I, D, V = variant::Ds2484> {
     pub(crate) i2c: I,
     pub(crate) addr: u8,
@@ -89,10 +101,11 @@ impl Default for Ds2484Builder {
 impl Ds2484Builder {
     /// Sets the 7-bit I2C slave address for the device (defaults to `0x18`).
     ///
-    /// While the DS2484 has a fixed 7-bit address of `0x18`, compatible devices
-    /// support pin-selectable addresses (e.g., DS2482-100 `AD1:AD0` selects
-    /// `0x18..=0x1b`, and DS2482-800 `AD2:AD0` selects `0x18..=0x1f`) or I2C
-    /// address translators.
+    /// While the DS2484 has a fixed 7-bit address of `0x18`, a board may sit
+    /// behind an I2C address translator (or use another DS2484-register-
+    /// compatible setup). For a DS2482-100 (`AD1:AD0` selecting `0x18..=0x1b`),
+    /// prefer [`Ds2482Builder::with_address`] to retain compile-time protection
+    /// against DS2484-only registers.
     pub fn with_address(mut self, addr: u8) -> Self {
         self.addr = addr;
         self
@@ -141,6 +154,98 @@ impl Ds2484Builder {
         i2c: I,
         delay: D,
     ) -> Ds2484Result<Ds2484<I, D>, I::Error> {
+        let mut dev = Ds2484 {
+            i2c,
+            addr: self.addr,
+            delay,
+            retries: self.retries,
+            reset: false,
+            overdrive: false,
+            _variant: PhantomData,
+        };
+        dev.bus_reset_async().await?;
+        self.config.async_write(&mut dev).await?;
+        dev.overdrive = self.config.onewire_speed();
+        Ok(dev)
+    }
+}
+
+/// Builder for creating a [`Ds2482`](crate::Ds2482) (DS2482-100) instance with
+/// custom configuration.
+///
+/// Unlike [`Ds2484Builder`], this builder accepts [`Ds2482Configuration`]
+/// (which omits the DS2484-only `PDN` bit) and produces a
+/// [`Ds2482`](crate::Ds2482) instance that disallows DS2484-only
+/// [`OneWirePortConfiguration`] operations at compile time.
+pub struct Ds2482Builder {
+    pub(crate) addr: u8,
+    pub(crate) retries: u8,
+    pub(crate) config: Ds2482Configuration,
+}
+
+impl Default for Ds2482Builder {
+    fn default() -> Self {
+        Ds2482Builder {
+            addr: DEFAULT_I2C_ADDR,
+            retries: 100,
+            config: Ds2482Configuration::new(),
+        }
+    }
+}
+
+impl Ds2482Builder {
+    /// Sets the 7-bit I2C slave address for the DS2482-100 (defaults to
+    /// `0x18`).
+    ///
+    /// The DS2482-100 `AD1:AD0` address pins select `0x18..=0x1b`, and other
+    /// addresses may be used behind an I2C address translator.
+    pub fn with_address(mut self, addr: u8) -> Self {
+        self.addr = addr;
+        self
+    }
+
+    /// Sets the retry count for the device.
+    ///
+    /// The retry count determines how long the host waits before operations on
+    /// the 1-Wire or I2C bus time out.
+    pub fn with_retries(mut self, retries: u8) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    /// Sets the DS2482-100 device configuration.
+    pub fn with_config(mut self, config: Ds2482Configuration) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Builds a new [`Ds2482`](crate::Ds2482) instance synchronously.
+    pub fn build<I: I2c<SevenBitAddress>, D: DelayNs>(
+        mut self,
+        i2c: I,
+        delay: D,
+    ) -> Ds2484Result<Ds2484<I, D, variant::Ds2482>, I::Error> {
+        let mut dev = Ds2484 {
+            i2c,
+            addr: self.addr,
+            delay,
+            retries: self.retries,
+            reset: false,
+            overdrive: false,
+            _variant: PhantomData,
+        };
+        dev.bus_reset()?;
+        self.config.write(&mut dev)?;
+        dev.overdrive = self.config.onewire_speed();
+        Ok(dev)
+    }
+
+    /// Builds a new [`Ds2482`](crate::Ds2482) instance asynchronously.
+    pub async fn build_async<I: I2cAsync<SevenBitAddressAsync>, D: DelayNsAsync>(
+        mut self,
+        i2c: I,
+        delay: D,
+    ) -> Ds2484Result<Ds2484<I, D, variant::Ds2482>, I::Error> {
         let mut dev = Ds2484 {
             i2c,
             addr: self.addr,
@@ -469,7 +574,63 @@ impl Interact<variant::Ds2484> for DeviceConfiguration {
     }
 }
 
-/// 1-Wire port parameters.
+#[bitfield(u8)]
+/// # Device configuration register (DS2482-100)
+///
+/// The DS2482-100 supports three 1-Wire features through the Configuration
+/// register:
+/// - Active Pullup (APU, bit 0)
+/// - Strong Pullup (SPU, bit 2)
+/// - 1-Wire Speed (1WS, bit 3)
+///
+/// Unlike the DS2484 (which defines `PDN` at bit 1), the DS2482-100 datasheet
+/// (Rev 10) marks bit 1 as reserved `0` (written with complement `1` in bit 5).
+/// This type only implements [`Interact<variant::Ds2482>`] and
+/// [`InteractAsync<variant::Ds2482>`], so it can only be used with
+/// [`Ds2482`](crate::Ds2482) instances.
+pub struct Ds2482Configuration {
+    /// Controls whether an active pullup (controlled slew-rate transistor)
+    /// or passive pullup resistor is used to drive the 1-Wire line from low to high.
+    pub active_pullup: bool,
+    // Keep 1-bit padding at bit 1 (`0`) so `#[bitfield(u8)]` places `strong_pullup`
+    // at bit 2 (`0x04`) and `onewire_speed` at bit 3 (`0x08`).
+    #[bits(1)]
+    __: bool,
+    /// Activates strong pullup power delivery immediately after the next
+    /// 1-Wire Write Byte or 1-Wire Single Bit command.
+    pub strong_pullup: bool,
+    /// Selects 1-Wire communication speed (`false` = standard, `true` = overdrive).
+    pub(crate) onewire_speed: bool,
+    #[bits(4)]
+    reserved: u8,
+}
+
+impl Addressing for Ds2482Configuration {
+    const WRITE_ADDR: u8 = CONFIG_WRITE_ADDR;
+    const READ_PTR: u8 = CONFIG_READ_PTR;
+}
+
+impl Interact<variant::Ds2482> for Ds2482Configuration {
+    fn read<I: I2c<SevenBitAddress>, D: DelayNs>(
+        &mut self,
+        dev: &mut Ds2484<I, D, variant::Ds2482>,
+    ) -> Result<(), Ds2484Error<I::Error>> {
+        self.0 = dev.read_config_raw()?;
+        Ok(())
+    }
+
+    fn write<I: I2c<SevenBitAddress>, D: DelayNs>(
+        &mut self,
+        dev: &mut Ds2484<I, D, variant::Ds2482>,
+    ) -> Result<(), Ds2484Error<I::Error>> {
+        self.0 = dev.write_config_raw(self.0)?;
+        Ok(())
+    }
+}
+
+/// 1-Wire port parameters (DS2484 only; the DS2482-100 uses factory-trimmed
+/// timing and does not implement `Adjust 1-Wire Port` `0xc3` / `Read Pointer`
+/// `0xb4`).
 ///
 /// Affects the 1-Wire timing or pull-up resistors.
 ///

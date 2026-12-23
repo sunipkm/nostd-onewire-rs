@@ -1,5 +1,6 @@
 use crate::{
-    DeviceConfiguration, DeviceStatus, Ds2484, Ds2484Error, Ds2484Result, OneWirePortConfiguration,
+    DeviceConfiguration, DeviceStatus, Ds2482Configuration, Ds2484, Ds2484Error, Ds2484Result,
+    OneWirePortConfiguration,
     registers::{
         CONFIG_READ_PTR, CONFIG_WRITE_ADDR, DEVICE_RST_CMD, DEVICE_STATUS_PTR, READ_PTR_CMD,
     },
@@ -130,6 +131,26 @@ impl InteractAsync<variant::Ds2484> for DeviceConfiguration {
     async fn async_write<I: I2cAsync<SevenBitAddressAsync>, D: DelayNsAsync>(
         &mut self,
         dev: &mut Ds2484<I, D, variant::Ds2484>,
+    ) -> Result<(), Ds2484Error<I::Error>> {
+        let raw = dev.write_config_raw_async(u8::from(*self)).await?;
+        *self = raw.into();
+        Ok(())
+    }
+}
+
+impl InteractAsync<variant::Ds2482> for Ds2482Configuration {
+    async fn async_read<I: I2cAsync<SevenBitAddressAsync>, D: DelayNsAsync>(
+        &mut self,
+        dev: &mut Ds2484<I, D, variant::Ds2482>,
+    ) -> Result<(), Ds2484Error<I::Error>> {
+        let raw = dev.read_config_raw_async().await?;
+        *self = Ds2482Configuration::from(raw);
+        Ok(())
+    }
+
+    async fn async_write<I: I2cAsync<SevenBitAddressAsync>, D: DelayNsAsync>(
+        &mut self,
+        dev: &mut Ds2484<I, D, variant::Ds2482>,
     ) -> Result<(), Ds2484Error<I::Error>> {
         let raw = dev.write_config_raw_async(u8::from(*self)).await?;
         *self = raw.into();

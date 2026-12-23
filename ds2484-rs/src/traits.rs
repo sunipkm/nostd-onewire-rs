@@ -12,12 +12,13 @@ pub trait Addressing {
     const READ_PTR: u8;
 }
 
-/// Trait for interacting with a DS2484-family I2C 1-Wire master.
+/// Trait for interacting with a DS2484 or DS2482-100 I2C 1-Wire master.
 ///
 /// The type parameter `V` selects which chip variant supports the register
-/// (defaulting to [`variant::Ds2484`]). Registers supported by all variants
-/// implement `Interact<V>` generically; chip-specific registers implement
-/// `Interact` only for the variants that support them.
+/// (defaulting to [`variant::Ds2484`]). Registers supported by both chips
+/// implement `Interact<V>` generically for all `V`; DS2484-only registers
+/// implement `Interact<variant::Ds2484>` only, and DS2482-100-only registers
+/// implement `Interact<variant::Ds2482>` only.
 pub trait Interact<V = variant::Ds2484>: Addressing {
     /// Read the register value from the bridge.
     fn read<I: I2c<SevenBitAddress>, D: DelayNs>(

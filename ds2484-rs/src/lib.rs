@@ -13,14 +13,29 @@ mod traits_async;
 
 pub use error::Ds2484Error;
 pub use registers::{
-    DeviceConfiguration, DeviceStatus, Ds2484, Ds2484Builder, OneWireConfigurationBuilder,
-    OneWirePortConfiguration, variant,
+    DeviceConfiguration, DeviceStatus, Ds2482Builder, Ds2482Configuration, Ds2484, Ds2484Builder,
+    OneWireConfigurationBuilder, OneWirePortConfiguration, variant,
 };
 pub use traits::Interact;
 pub use traits_async::InteractAsync;
 
 /// Results of DS2484-specific function calls.
 pub type Ds2484Result<T, E> = Result<T, Ds2484Error<E>>;
+
+/// Type alias for a DS2482-100 I2C-to-1-Wire bridge instance.
+///
+/// Shares the [`OneWire`], [`OneWireAsync`], and [`DeviceStatus`] interface with
+/// [`Ds2484`], while restricting register access at compile time to registers
+/// supported by the DS2482-100 ([`Ds2482Configuration`] instead of
+/// [`DeviceConfiguration`], and disallowing DS2484-only
+/// [`OneWirePortConfiguration`]).
+pub type Ds2482<I, D> = Ds2484<I, D, variant::Ds2482>;
+
+/// Error type alias for DS2482-100 operations.
+pub type Ds2482Error<E> = Ds2484Error<E>;
+
+/// Result type alias for DS2482-100 operations.
+pub type Ds2482Result<T, E> = Ds2484Result<T, E>;
 
 mod test {
     #[cfg(test)]
@@ -326,6 +341,142 @@ mod test {
         i2c.done();
     }
 
+    #[test]
+    fn test_config_bit_positions() {
+        use super::*;
+        // Verify APU (bit 0 = 0x01), PDN (bit 1 = 0x02 on DS2484 only), and
+        // SPU (bit 2 = 0x04) stay at their hardware bit positions on both
+        // DeviceConfiguration (DS2484) and Ds2482Configuration (DS2482-100).
+        let cfg = DeviceConfiguration::new().with_active_pullup(true);
+        assert_eq!(cfg.into_bits(), 0x01);
+
+        let cfg = DeviceConfiguration::new().with_power_down_1wire(true);
+        assert_eq!(cfg.into_bits(), 0x02);
+
+        let cfg = DeviceConfiguration::new().with_strong_pullup(true);
+        assert_eq!(cfg.into_bits(), 0x04);
+
+        let cfg = DeviceConfiguration::new()
+            .with_active_pullup(true)
+            .with_strong_pullup(true);
+        assert_eq!(cfg.into_bits(), 0x05);
+
+        let cfg = Ds2482Configuration::new().with_active_pullup(true);
+        assert_eq!(cfg.into_bits(), 0x01);
+
+        let cfg = Ds2482Configuration::new().with_strong_pullup(true);
+        assert_eq!(cfg.into_bits(), 0x04);
+
+        let cfg = Ds2482Configuration::new()
+            .with_active_pullup(true)
+            .with_strong_pullup(true);
+        assert_eq!(cfg.into_bits(), 0x05);
+    }
+
+    #[test]
+    fn test_ds2484_and_ds2482_coexist() {
+        use crate::registers::{DEVICE_RST_CMD, DEVICE_STATUS_PTR, READ_PTR_CMD};
+        use crate::traits::Addressing;
+        extern crate std;
+        use super::*;
+        use embedded_hal_mock::eh1::delay::NoopDelay as DelayMock;
+        use embedded_hal_mock::eh1::i2c::{Mock as I2cMock, Transaction as I2cTransaction};
+
+        const DS2484_ADDR: u8 = 0x18;
+        const DS2482_ADDR: u8 = 0x1b;
+
+        let default_port_cfg = OneWirePortConfiguration::default();
+        let default_port_readback = std::vec![0x06; 8];
+
+        // DS2484 transactions: reset + config with PDN=0/APU=1 (0x01 -> 0xe1)
+        // + write/read OneWirePortConfiguration (0xc3 / 0xb4).
+        let mut i2c_2484 = I2cMock::new(&[
+            I2cTransaction::write(DS2484_ADDR, std::vec![DEVICE_RST_CMD]),
+            I2cTransaction::write_read(
+                DS2484_ADDR,
+                std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR],
+                std::vec![0x10],
+            ),
+            I2cTransaction::write(DS2484_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(DS2484_ADDR, std::vec![0x00]),
+            I2cTransaction::write(
+                DS2484_ADDR,
+                std::vec![DeviceConfiguration::WRITE_ADDR, 0xe1],
+            ),
+            I2cTransaction::read(DS2484_ADDR, std::vec![0x01]),
+            // OneWirePortConfiguration::write (DS2484-only)
+            I2cTransaction::write(DS2484_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(DS2484_ADDR, std::vec![0x00]),
+            I2cTransaction::write(DS2484_ADDR, default_port_cfg.to_bytes().to_vec()),
+            I2cTransaction::write_read(
+                DS2484_ADDR,
+                std::vec![READ_PTR_CMD, OneWirePortConfiguration::READ_PTR],
+                default_port_readback,
+            ),
+        ]);
+
+        // DS2482-100 transactions at 0x1b: reset + Ds2482Configuration(APU=1 -> 0xe1)
+        // + get_status() + set_strong_pullup(true) masking any spurious bit 1 -> 0xa5.
+        let mut i2c_2482 = I2cMock::new(&[
+            I2cTransaction::write(DS2482_ADDR, std::vec![DEVICE_RST_CMD]),
+            I2cTransaction::write_read(
+                DS2482_ADDR,
+                std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR],
+                std::vec![0x10],
+            ),
+            I2cTransaction::write(DS2482_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(DS2482_ADDR, std::vec![0x00]),
+            I2cTransaction::write(
+                DS2482_ADDR,
+                std::vec![Ds2482Configuration::WRITE_ADDR, 0xe1],
+            ),
+            I2cTransaction::read(DS2482_ADDR, std::vec![0x01]),
+            // get_status() works on Ds2482 via impl<V> Interact<V> for DeviceStatus
+            I2cTransaction::write_read(
+                DS2482_ADDR,
+                std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR],
+                std::vec![0x08],
+            ),
+            // set_strong_pullup(true): even if readback had bit 1 set (0x03),
+            // variant::Ds2482::CONFIG_MASK (0x0d) clears bit 1 before writing
+            // APU=1|SPU=1 (0x05 -> complement 0xa5).
+            I2cTransaction::write_read(
+                DS2482_ADDR,
+                std::vec![READ_PTR_CMD, Ds2482Configuration::READ_PTR],
+                std::vec![0x03],
+            ),
+            I2cTransaction::write(DS2482_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(DS2482_ADDR, std::vec![0x00]),
+            I2cTransaction::write(
+                DS2482_ADDR,
+                std::vec![Ds2482Configuration::WRITE_ADDR, 0xa5],
+            ),
+            I2cTransaction::read(DS2482_ADDR, std::vec![0x05]),
+        ]);
+
+        // Both chip variants coexist simultaneously in the same scope.
+        let mut ds2484: Ds2484<_, _> = Ds2484Builder::default()
+            .with_config(DeviceConfiguration::new().with_active_pullup(true))
+            .build(&mut i2c_2484, DelayMock::new())
+            .unwrap();
+        let mut ds2482: Ds2482<_, _> = Ds2482Builder::default()
+            .with_address(DS2482_ADDR)
+            .with_config(Ds2482Configuration::new().with_active_pullup(true))
+            .build(&mut i2c_2482, DelayMock::new())
+            .unwrap();
+
+        let mut port_cfg = OneWirePortConfiguration::default();
+        port_cfg.write(&mut ds2484).unwrap();
+        assert_eq!(port_cfg, OneWirePortConfiguration::default());
+
+        let status = ds2482.get_status().unwrap();
+        assert!(status.logic_level());
+        ds2482.set_strong_pullup(true).unwrap();
+
+        i2c_2484.done();
+        i2c_2482.done();
+    }
+
     #[cfg(test)]
     mod async_tests {
         extern crate std;
@@ -493,6 +644,53 @@ mod test {
                     .build_async(AsyncI2cMock(&mut i2c), AsyncNoopDelay),
             )
             .unwrap();
+            i2c.done();
+        }
+
+        #[test]
+        fn test_ds2482_async() {
+            const DS2482_ADDR: u8 = 0x1b;
+            let mut i2c = I2cMock::new(&[
+                I2cTransaction::write(DS2482_ADDR, std::vec![DEVICE_RST_CMD]),
+                I2cTransaction::read(DS2482_ADDR, std::vec![0x10]),
+                I2cTransaction::write(DS2482_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+                I2cTransaction::read(DS2482_ADDR, std::vec![0x00]),
+                I2cTransaction::write_read(
+                    DS2482_ADDR,
+                    std::vec![Ds2482Configuration::WRITE_ADDR, 0xe1],
+                    std::vec![0x01],
+                ),
+                // get_status_async()
+                I2cTransaction::write_read(
+                    DS2482_ADDR,
+                    std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR],
+                    std::vec![0x08],
+                ),
+                // async set_strong_pullup(true) masks bit 1 (0x03 -> 0x05 / 0xa5)
+                I2cTransaction::write_read(
+                    DS2482_ADDR,
+                    std::vec![READ_PTR_CMD, Ds2482Configuration::READ_PTR],
+                    std::vec![0x03],
+                ),
+                I2cTransaction::write(DS2482_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+                I2cTransaction::read(DS2482_ADDR, std::vec![0x00]),
+                I2cTransaction::write_read(
+                    DS2482_ADDR,
+                    std::vec![Ds2482Configuration::WRITE_ADDR, 0xa5],
+                    std::vec![0x05],
+                ),
+            ]);
+
+            let mut ds2482: Ds2482<_, _> = block_on(
+                Ds2482Builder::default()
+                    .with_address(DS2482_ADDR)
+                    .with_config(Ds2482Configuration::new().with_active_pullup(true))
+                    .build_async(AsyncI2cMock(&mut i2c), AsyncNoopDelay),
+            )
+            .unwrap();
+            let status = block_on(ds2482.get_status_async()).unwrap();
+            assert!(status.logic_level());
+            block_on(OneWireAsync::set_strong_pullup(&mut ds2482, true)).unwrap();
             i2c.done();
         }
     }
