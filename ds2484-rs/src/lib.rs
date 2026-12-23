@@ -14,7 +14,7 @@ mod traits_async;
 pub use error::Ds2484Error;
 pub use registers::{
     DeviceConfiguration, DeviceStatus, Ds2484, Ds2484Builder, OneWireConfigurationBuilder,
-    OneWirePortConfiguration,
+    OneWirePortConfiguration, variant,
 };
 pub use traits::Interact;
 pub use traits_async::InteractAsync;

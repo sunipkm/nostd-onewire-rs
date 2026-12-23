@@ -3,6 +3,7 @@ use crate::{
     traits::{Addressing, Interact},
 };
 use bitfield_struct::bitfield;
+use core::marker::PhantomData;
 use embedded_hal::{
     delay::DelayNs,
     i2c::{I2c, SevenBitAddress},
@@ -18,18 +19,54 @@ pub(crate) const DEFAULT_I2C_ADDR: u8 = 0x18;
 pub(crate) const READ_PTR_CMD: u8 = 0xe1; // Set the read pointer
 pub(crate) const DEVICE_STATUS_PTR: u8 = 0xf0; // Device status register
 pub(crate) const DEVICE_RST_CMD: u8 = 0xf0; // Reset the device
+pub(crate) const CONFIG_WRITE_ADDR: u8 = 0xd2; // Write Device Configuration
+pub(crate) const CONFIG_READ_PTR: u8 = 0xc3; // Configuration register read pointer
+pub(crate) const CONFIG_SPU_BIT: u8 = 1 << 2; // Strong Pullup (SPU) bit
+pub(crate) const CONFIG_1WS_BIT: u8 = 1 << 3; // 1-Wire Speed (1WS) bit
 
-/// A DS2484 I2C to 1-Wire bridge device.
+/// Chip-variant marker types for [`Ds2484`].
 ///
-/// Takes ownership of an I2C bus (implementing [`I2c`](embedded_hal::i2c::I2c) trait)
-/// and a timer object implementing the [`DelayNs`](embedded_hal::delay::DelayNs) trait.
-pub struct Ds2484<I, D> {
+/// Parameterizing [`Ds2484<I, D, V>`](Ds2484) with a zero-sized marker lets
+/// compatible bridge variants share the common 1-Wire implementation while
+/// rejecting unsupported registers at compile time.
+pub mod variant {
+    mod private {
+        pub trait Sealed {}
+        impl Sealed for super::Ds2484 {}
+    }
+
+    /// Sealed trait describing chip-specific register properties for a bridge
+    /// variant.
+    pub trait ChipVariant: private::Sealed {
+        /// Bitmask of valid lower-nibble configuration bits (`0x0f` for
+        /// DS2484).
+        const CONFIG_MASK: u8;
+    }
+
+    /// Marker type for the Analog Devices DS2484 bridge (default).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Ds2484;
+
+    impl ChipVariant for Ds2484 {
+        const CONFIG_MASK: u8 = 0x0f;
+    }
+}
+
+/// A DS2484 (or compatible variant) I2C to 1-Wire bridge device.
+///
+/// Takes ownership of an I2C bus (implementing [`I2c`](embedded_hal::i2c::I2c)
+/// trait) and a timer object implementing the
+/// [`DelayNs`](embedded_hal::delay::DelayNs) trait.
+///
+/// The chip-variant marker `V` defaults to [`variant::Ds2484`].
+pub struct Ds2484<I, D, V = variant::Ds2484> {
     pub(crate) i2c: I,
     pub(crate) addr: u8,
     pub(crate) delay: D,
     pub(crate) retries: u8,
     pub(crate) reset: bool, // Indicates if the device has been reset
     pub(crate) overdrive: bool,
+    pub(crate) _variant: PhantomData<V>,
 }
 
 /// Builder for creating a [`Ds2484`] instance with custom configuration.
@@ -90,6 +127,7 @@ impl Ds2484Builder {
             retries: self.retries,
             reset: false,
             overdrive: false,
+            _variant: PhantomData,
         };
         dev.bus_reset()?;
         self.config.write(&mut dev)?;
@@ -110,6 +148,7 @@ impl Ds2484Builder {
             retries: self.retries,
             reset: false,
             overdrive: false,
+            _variant: PhantomData,
         };
         dev.bus_reset_async().await?;
         self.config.async_write(&mut dev).await?;
@@ -118,21 +157,19 @@ impl Ds2484Builder {
     }
 }
 
-impl<I: I2c<SevenBitAddress>, D: DelayNs> Ds2484<I, D> {
+impl<I: I2c<SevenBitAddress>, D: DelayNs, V> Ds2484<I, D, V> {
     /// Get the status of the device.
     pub fn get_status(&mut self) -> Ds2484Result<DeviceStatus, I::Error> {
         let mut stat = DeviceStatus::default();
         stat.read(self)?;
         Ok(stat)
     }
-}
 
-impl<I2C: I2c<SevenBitAddress>, D: DelayNs> Ds2484<I2C, D> {
     /// Reset the device.
     ///
     /// Performs a global reset of device state machine logic. Terminates any ongoing 1-Wire
     /// communication.
-    pub fn bus_reset(&mut self) -> Ds2484Result<DeviceStatus, I2C::Error> {
+    pub fn bus_reset(&mut self) -> Ds2484Result<DeviceStatus, I::Error> {
         self.i2c.write(self.addr, &[DEVICE_RST_CMD])?;
         self.reset = true;
         let mut tries = 0;
@@ -152,7 +189,7 @@ impl<I2C: I2c<SevenBitAddress>, D: DelayNs> Ds2484<I2C, D> {
         }
     }
 
-    pub(crate) fn onewire_wait(&mut self) -> Ds2484Result<DeviceStatus, I2C::Error> {
+    pub(crate) fn onewire_wait(&mut self) -> Ds2484Result<DeviceStatus, I::Error> {
         let mut tries = 0;
         let mut status = DeviceStatus::default();
         let mut buf = [0; 1];
@@ -176,6 +213,26 @@ impl<I2C: I2c<SevenBitAddress>, D: DelayNs> Ds2484<I2C, D> {
         } else {
             Ok(status)
         }
+    }
+}
+
+impl<I: I2c<SevenBitAddress>, D: DelayNs, V: variant::ChipVariant> Ds2484<I, D, V> {
+    pub(crate) fn read_config_raw(&mut self) -> Ds2484Result<u8, I::Error> {
+        let mut buf = [0; 1];
+        self.i2c
+            .write_read(self.addr, &[READ_PTR_CMD, CONFIG_READ_PTR], &mut buf)?;
+        Ok(buf[0] & V::CONFIG_MASK)
+    }
+
+    pub(crate) fn write_config_raw(&mut self, value: u8) -> Ds2484Result<u8, I::Error> {
+        self.onewire_wait()?;
+        let low = value & V::CONFIG_MASK;
+        let out = low | ((!low & 0x0f) << 4);
+        let mut buf = [0; 1];
+        self.i2c.write(self.addr, &[CONFIG_WRITE_ADDR, out])?;
+        self.i2c.read(self.addr, &mut buf)?;
+        self.reset = false; // Reset the device state after writing configuration
+        Ok(buf[0] & V::CONFIG_MASK)
     }
 }
 
@@ -286,10 +343,10 @@ impl Addressing for DeviceStatus {
     const READ_PTR: u8 = 0xf0;
 }
 
-impl Interact for DeviceStatus {
+impl<V> Interact<V> for DeviceStatus {
     fn read<I: I2c<SevenBitAddress>, D>(
         &mut self,
-        dev: &mut Ds2484<I, D>,
+        dev: &mut Ds2484<I, D, V>,
     ) -> Result<(), Ds2484Error<I::Error>> {
         let mut val = [0; 1];
         dev.i2c
@@ -300,7 +357,7 @@ impl Interact for DeviceStatus {
 
     fn write<I: I2c<SevenBitAddress>, D>(
         &mut self,
-        _dev: &mut Ds2484<I, D>,
+        _dev: &mut Ds2484<I, D, V>,
     ) -> Result<(), Ds2484Error<I::Error>> {
         Ok(())
     }
@@ -390,33 +447,24 @@ pub struct DeviceConfiguration {
 }
 
 impl Addressing for DeviceConfiguration {
-    const WRITE_ADDR: u8 = 0xd2;
-    const READ_PTR: u8 = 0xc3;
+    const WRITE_ADDR: u8 = CONFIG_WRITE_ADDR;
+    const READ_PTR: u8 = CONFIG_READ_PTR;
 }
 
-impl Interact for DeviceConfiguration {
+impl Interact<variant::Ds2484> for DeviceConfiguration {
     fn read<I: I2c<SevenBitAddress>, D: DelayNs>(
         &mut self,
-        dev: &mut Ds2484<I, D>,
+        dev: &mut Ds2484<I, D, variant::Ds2484>,
     ) -> Result<(), Ds2484Error<I::Error>> {
-        let mut buf = [0; 1];
-        dev.i2c
-            .write_read(dev.addr, &[READ_PTR_CMD, Self::READ_PTR], &mut buf)?;
-        self.0 = buf[0];
+        self.0 = dev.read_config_raw()?;
         Ok(())
     }
 
     fn write<I: I2c<SevenBitAddress>, D: DelayNs>(
         &mut self,
-        dev: &mut Ds2484<I, D>,
+        dev: &mut Ds2484<I, D, variant::Ds2484>,
     ) -> Result<(), Ds2484Error<I::Error>> {
-        dev.onewire_wait()?;
-        let out = (self.0 & 0x0f) | ((!self.0 & 0x0f) << 4);
-        let mut buf = [0; 1];
-        dev.i2c.write(dev.addr, &[Self::WRITE_ADDR, out])?;
-        dev.i2c.read(dev.addr, &mut buf)?;
-        dev.reset = false; // Reset the device state after writing configuration
-        self.0 = buf[0];
+        self.0 = dev.write_config_raw(self.0)?;
         Ok(())
     }
 }
@@ -444,10 +492,10 @@ impl Addressing for OneWirePortConfiguration {
     const READ_PTR: u8 = 0xb4;
 }
 
-impl Interact for OneWirePortConfiguration {
+impl Interact<variant::Ds2484> for OneWirePortConfiguration {
     fn read<I: I2c<SevenBitAddress>, D: DelayNs>(
         &mut self,
-        dev: &mut Ds2484<I, D>,
+        dev: &mut Ds2484<I, D, variant::Ds2484>,
     ) -> Result<(), Ds2484Error<I::Error>> {
         let mut buf = [0; 8];
         dev.i2c
@@ -458,7 +506,7 @@ impl Interact for OneWirePortConfiguration {
 
     fn write<I: I2c<SevenBitAddress>, D: DelayNs>(
         &mut self,
-        dev: &mut Ds2484<I, D>,
+        dev: &mut Ds2484<I, D, variant::Ds2484>,
     ) -> Result<(), Ds2484Error<I::Error>> {
         dev.onewire_wait()?;
         dev.i2c.write(dev.addr, &self.to_bytes())?;

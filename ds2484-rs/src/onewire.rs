@@ -1,6 +1,7 @@
 use crate::{
-    DeviceConfiguration, Ds2484, Ds2484Error, Interact,
-    registers::{DeviceStatus, READ_PTR_CMD},
+    Ds2484, Ds2484Error,
+    registers::{CONFIG_1WS_BIT, CONFIG_SPU_BIT, DeviceStatus, READ_PTR_CMD},
+    variant,
 };
 use embedded_hal::{
     delay::DelayNs,
@@ -23,7 +24,7 @@ pub(crate) const ONEWIRE_TRIPLET: u8 = 0x78;
 #[cfg(feature = "triplet-read")]
 pub(crate) const TRIPLET_DIR_BIT: u8 = 1 << 7;
 
-impl<I2C: I2c<SevenBitAddress>, D: DelayNs> OneWire for Ds2484<I2C, D> {
+impl<I2C: I2c<SevenBitAddress>, D: DelayNs, V: variant::ChipVariant> OneWire for Ds2484<I2C, D, V> {
     type Status = DeviceStatus;
 
     type BusError = Ds2484Error<I2C::Error>;
@@ -125,9 +126,8 @@ impl<I2C: I2c<SevenBitAddress>, D: DelayNs> OneWire for Ds2484<I2C, D> {
     }
 
     fn set_overdrive_mode(&mut self, enable: bool) -> OneWireResult<(), Self::BusError> {
-        let mut config = DeviceConfiguration::new();
-        config.read(self)?;
-        let cur = config.onewire_speed();
+        let mut config = self.read_config_raw()?;
+        let cur = (config & CONFIG_1WS_BIT) != 0;
         if enable == cur {
             return Ok(()); // No change needed
         }
@@ -135,13 +135,13 @@ impl<I2C: I2c<SevenBitAddress>, D: DelayNs> OneWire for Ds2484<I2C, D> {
             // not currently in overdrive mode
             self.reset()?;
             self.write_byte(ONEWIRE_SKIP_ROM_CMD_OD)?;
-            config.set_onewire_speed(true);
-            config.write(self)?;
+            config |= CONFIG_1WS_BIT;
+            self.write_config_raw(config)?;
             self.overdrive = true;
             self.reset()?; // reset the bus to apply changes
         } else {
-            config.set_onewire_speed(false);
-            config.write(self)?;
+            config &= !CONFIG_1WS_BIT;
+            self.write_config_raw(config)?;
             self.overdrive = false;
             self.reset()?; // reset the bus to apply changes
         }
@@ -152,13 +152,17 @@ impl<I2C: I2c<SevenBitAddress>, D: DelayNs> OneWire for Ds2484<I2C, D> {
         if self.reset {
             return Err(OneWireError::BusUninitialized);
         }
-        // Read the current DeviceConfiguration (0xc3) first so existing APU / 1WS
-        // bits are preserved. `config.write` waits for 1WB == 0 before issuing
-        // Write Configuration (0xd2) with the upper-nibble one's complement.
-        let mut config = DeviceConfiguration::new();
-        config.read(self)?;
-        config.set_strong_pullup(enable);
-        config.write(self)?;
+        // Read the current Configuration register (0xc3) first so existing APU / 1WS
+        // bits are preserved. `write_config_raw` masks with `V::CONFIG_MASK` and
+        // waits for 1WB == 0 before issuing Write Configuration (0xd2) with the
+        // upper-nibble one's complement.
+        let mut config = self.read_config_raw()?;
+        if enable {
+            config |= CONFIG_SPU_BIT;
+        } else {
+            config &= !CONFIG_SPU_BIT;
+        }
+        self.write_config_raw(config)?;
         Ok(())
     }
 }
