@@ -221,7 +221,7 @@ pub(crate) mod test {
     extern crate std;
 
     use super::{OneWireSearch, OneWireSearchKind};
-    use crate::{OneWire, OneWireCrc, OneWireResult, OneWireStatus};
+    use crate::{OneWire, OneWireCrc, OneWireError, OneWireResult, OneWireStatus};
     use std::vec::Vec;
 
     pub(crate) struct SimStatus {
@@ -370,6 +370,10 @@ pub(crate) mod test {
         let expected = std::vec![rom1, rom2, rom3];
 
         let mut bus = SimSearchBus::new(expected.clone());
+        assert!(matches!(
+            bus.set_strong_pullup(true),
+            Err(OneWireError::Unimplemented)
+        ));
         let mut search = OneWireSearch::new(&mut bus, OneWireSearchKind::Normal);
 
         let mut found = Vec::new();

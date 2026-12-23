@@ -233,7 +233,63 @@ mod test {
         i2c.done();
     }
 
-    #[cfg(all(test, feature = "triplet-read"))]
+    #[test]
+    fn test_ds2484_strong_pullup() {
+        use crate::registers::{DEVICE_RST_CMD, DEVICE_STATUS_PTR, READ_PTR_CMD};
+        use crate::traits::Addressing;
+        extern crate std;
+        use super::*;
+        use embedded_hal_mock::eh1::delay::NoopDelay as DelayMock;
+        use embedded_hal_mock::eh1::i2c::{Mock as I2cMock, Transaction as I2cTransaction};
+
+        // Write Configuration (0xd2) requires upper nibble = ~lower_nibble:
+        // - 0x00 (all off)        -> (!0x0 << 4) | 0x0 = 0xf0
+        // - 0x04 (SPU=1, APU=0)   -> (!0x4 << 4) | 0x4 = 0xb4
+        // - 0x01 (SPU=0, APU=1)   -> (!0x1 << 4) | 0x1 = 0xe1
+        // When read back from READ_PTR (0xc3), the upper nibble is always 0x0.
+        let mut i2c = I2cMock::new(&[
+            // Build with default config (0x00 -> writes 0xf0)
+            I2cTransaction::write(0x18, std::vec![DEVICE_RST_CMD]),
+            I2cTransaction::write_read(
+                0x18,
+                std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR],
+                std::vec![0x10], // Status.RST = 1
+            ),
+            I2cTransaction::write(0x18, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(0x18, std::vec![0x00]),
+            I2cTransaction::write(0x18, std::vec![DeviceConfiguration::WRITE_ADDR, 0xf0]),
+            I2cTransaction::read(0x18, std::vec![0x00]),
+            // set_strong_pullup(true) when current config is 0x00 -> writes 0xb4 (SPU=1)
+            I2cTransaction::write_read(
+                0x18,
+                std::vec![READ_PTR_CMD, DeviceConfiguration::READ_PTR],
+                std::vec![0x00],
+            ),
+            I2cTransaction::write(0x18, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(0x18, std::vec![0x00]),
+            I2cTransaction::write(0x18, std::vec![DeviceConfiguration::WRITE_ADDR, 0xb4]),
+            I2cTransaction::read(0x18, std::vec![0x04]),
+            // set_strong_pullup(false) when current config is 0x05 (APU=1 | SPU=1)
+            // -> preserves APU=1 and clears SPU=0, writing 0xe1
+            I2cTransaction::write_read(
+                0x18,
+                std::vec![READ_PTR_CMD, DeviceConfiguration::READ_PTR],
+                std::vec![0x05],
+            ),
+            I2cTransaction::write(0x18, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(0x18, std::vec![0x00]),
+            I2cTransaction::write(0x18, std::vec![DeviceConfiguration::WRITE_ADDR, 0xe1]),
+            I2cTransaction::read(0x18, std::vec![0x01]),
+        ]);
+
+        let delay = DelayMock::new();
+        let mut ds2484 = Ds2484Builder::default().build(&mut i2c, delay).unwrap();
+        ds2484.set_strong_pullup(true).unwrap();
+        ds2484.set_strong_pullup(false).unwrap();
+        i2c.done();
+    }
+
+    #[cfg(test)]
     mod async_tests {
         extern crate std;
         use super::super::*;
@@ -293,6 +349,7 @@ mod test {
             async fn delay_ns(&mut self, _ns: u32) {}
         }
 
+        #[cfg(feature = "triplet-read")]
         #[test]
         fn test_ds2484_triplet_search_async() {
             use embedded_onewire::{OneWireSearchAsync, OneWireSearchKind};
@@ -326,6 +383,55 @@ mod test {
             assert_eq!(block_on(search.next()).unwrap(), Some(rom1));
             assert_eq!(block_on(search.next()).unwrap(), Some(rom2));
             assert_eq!(block_on(search.next()).unwrap(), None);
+            i2c.done();
+        }
+
+        #[test]
+        fn test_ds2484_strong_pullup_async() {
+            let mut i2c = I2cMock::new(&[
+                I2cTransaction::write(0x18, std::vec![DEVICE_RST_CMD]),
+                I2cTransaction::read(0x18, std::vec![0x10]),
+                I2cTransaction::write(0x18, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+                I2cTransaction::read(0x18, std::vec![0x00]),
+                I2cTransaction::write_read(
+                    0x18,
+                    std::vec![DeviceConfiguration::WRITE_ADDR, 0xf0],
+                    std::vec![0x00],
+                ),
+                // set_strong_pullup(true): 0x00 -> writes 0xb4 (SPU=1)
+                I2cTransaction::write_read(
+                    0x18,
+                    std::vec![READ_PTR_CMD, DeviceConfiguration::READ_PTR],
+                    std::vec![0x00],
+                ),
+                I2cTransaction::write(0x18, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+                I2cTransaction::read(0x18, std::vec![0x00]),
+                I2cTransaction::write_read(
+                    0x18,
+                    std::vec![DeviceConfiguration::WRITE_ADDR, 0xb4],
+                    std::vec![0x04],
+                ),
+                // set_strong_pullup(false): 0x05 (APU|SPU) -> writes 0xe1 (APU)
+                I2cTransaction::write_read(
+                    0x18,
+                    std::vec![READ_PTR_CMD, DeviceConfiguration::READ_PTR],
+                    std::vec![0x05],
+                ),
+                I2cTransaction::write(0x18, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+                I2cTransaction::read(0x18, std::vec![0x00]),
+                I2cTransaction::write_read(
+                    0x18,
+                    std::vec![DeviceConfiguration::WRITE_ADDR, 0xe1],
+                    std::vec![0x01],
+                ),
+            ]);
+
+            let mut ds2484 = block_on(
+                Ds2484Builder::default().build_async(AsyncI2cMock(&mut i2c), AsyncNoopDelay),
+            )
+            .unwrap();
+            block_on(OneWireAsync::set_strong_pullup(&mut ds2484, true)).unwrap();
+            block_on(OneWireAsync::set_strong_pullup(&mut ds2484, false)).unwrap();
             i2c.done();
         }
     }

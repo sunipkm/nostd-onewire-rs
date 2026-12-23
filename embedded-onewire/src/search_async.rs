@@ -268,6 +268,10 @@ mod test {
         let expected = std::vec![rom1, rom2, rom3];
 
         let mut bus = SimSearchBus::new(expected.clone());
+        assert!(matches!(
+            block_on(OneWireAsync::set_strong_pullup(&mut bus, true)),
+            Err(OneWireError::Unimplemented)
+        ));
         let mut search = OneWireSearchAsync::new(&mut bus, OneWireSearchKind::Normal);
 
         let mut found = Vec::new();

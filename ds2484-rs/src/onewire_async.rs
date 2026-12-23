@@ -130,4 +130,16 @@ impl<I2C: I2cAsync<SevenBitAddressAsync>, D: DelayNsAsync> OneWireAsync for Ds24
         }
         Ok(())
     }
+
+    async fn set_strong_pullup(&mut self, enable: bool) -> OneWireResult<(), Self::BusError> {
+        if self.reset {
+            return Err(OneWireError::BusUninitialized);
+        }
+        // Read-modify-write DeviceConfiguration (0xc3 -> 0xd2) to preserve APU / 1WS.
+        let mut config = DeviceConfiguration::new();
+        config.async_read(self).await?;
+        config.set_strong_pullup(enable);
+        config.async_write(self).await?;
+        Ok(())
+    }
 }

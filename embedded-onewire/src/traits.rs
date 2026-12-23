@@ -1,4 +1,4 @@
-use crate::OneWireResult;
+use crate::{OneWireError, OneWireResult};
 
 /// Trait describing the status of a 1-Wire bus.
 /// This trait is used to encapsulate the status of the bus after a reset operation.
@@ -177,4 +177,22 @@ pub trait OneWire {
     /// # Returns
     /// A result indicating the success or failure of the operation.
     fn set_overdrive_mode(&mut self, enable: bool) -> OneWireResult<(), Self::BusError>;
+
+    /// Arm or disable strong pull-up (`SPU`) power delivery on the 1-Wire bus.
+    ///
+    /// When `enable` is `true`, strong pull-up is armed so that it activates immediately
+    /// upon completion of the next [`OneWire::write_byte`] or [`OneWire::write_bit`] command
+    /// (for example, after [`OneWire::address`] and immediately before sending a temperature
+    /// conversion or EEPROM copy command to a parasitically powered device).
+    /// When `enable` is `false`, strong pull-up is deactivated.
+    ///
+    /// # Arguments
+    /// * `enable` - `true` to arm strong pull-up for the next write, `false` to disable it.
+    ///
+    /// # Errors
+    /// Returns [`OneWireError::Unimplemented`] if the bus master does not support strong pull-up,
+    /// or a bus error if communication with the master fails.
+    fn set_strong_pullup(&mut self, _enable: bool) -> OneWireResult<(), Self::BusError> {
+        Err(OneWireError::Unimplemented)
+    }
 }

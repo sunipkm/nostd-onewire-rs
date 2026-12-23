@@ -147,4 +147,18 @@ impl<I2C: I2c<SevenBitAddress>, D: DelayNs> OneWire for Ds2484<I2C, D> {
         }
         Ok(())
     }
+
+    fn set_strong_pullup(&mut self, enable: bool) -> OneWireResult<(), Self::BusError> {
+        if self.reset {
+            return Err(OneWireError::BusUninitialized);
+        }
+        // Read the current DeviceConfiguration (0xc3) first so existing APU / 1WS
+        // bits are preserved. `config.write` waits for 1WB == 0 before issuing
+        // Write Configuration (0xd2) with the upper-nibble one's complement.
+        let mut config = DeviceConfiguration::new();
+        config.read(self)?;
+        config.set_strong_pullup(enable);
+        config.write(self)?;
+        Ok(())
+    }
 }
