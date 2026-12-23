@@ -1,5 +1,5 @@
 #[cfg(feature = "triplet-read")]
-use crate::onewire::ONEWIRE_TRIPLET;
+use crate::onewire::{ONEWIRE_TRIPLET, TRIPLET_DIR_BIT};
 use crate::{
     DeviceConfiguration, Ds2484, Ds2484Error, InteractAsync,
     onewire::{
@@ -12,7 +12,9 @@ use embedded_hal_async::{
     delay::DelayNs as DelayNsAsync,
     i2c::{I2c as I2cAsync, SevenBitAddress as SevenBitAddressAsync},
 };
-use embedded_onewire::{consts::ONEWIRE_SKIP_ROM_CMD_OD, OneWireAsync, OneWireError, OneWireResult, OneWireStatus};
+use embedded_onewire::{
+    OneWireAsync, OneWireError, OneWireResult, OneWireStatus, consts::ONEWIRE_SKIP_ROM_CMD_OD,
+};
 
 impl<I2C: I2cAsync<SevenBitAddressAsync>, D: DelayNsAsync> OneWireAsync for Ds2484<I2C, D> {
     type Status = DeviceStatus;
@@ -78,13 +80,18 @@ impl<I2C: I2cAsync<SevenBitAddressAsync>, D: DelayNsAsync> OneWireAsync for Ds24
     }
 
     #[cfg(feature = "triplet-read")]
-    async fn read_triplet(&mut self) -> OneWireResult<(bool, bool, bool), Self::BusError> {
-        let direction = self.onewire_wait_async().await?.branch_dir_taken();
+    async fn read_triplet(
+        &mut self,
+        direction: bool,
+    ) -> OneWireResult<(bool, bool, bool), Self::BusError> {
+        if self.reset {
+            return Err(OneWireError::BusUninitialized);
+        }
+        // Ensure any prior 1-Wire command has finished (1WB == 0) before issuing Triplet.
+        self.onewire_wait_async().await?;
+        let dir_byte = if direction { TRIPLET_DIR_BIT } else { 0x00 };
         self.i2c
-            .write(
-                self.addr,
-                &[ONEWIRE_TRIPLET, { if direction { 0xff } else { 0x0 } }],
-            )
+            .write(self.addr, &[ONEWIRE_TRIPLET, dir_byte])
             .await
             .map_err(Ds2484Error::from)?;
         Ok(self.onewire_wait_async().await.map(|v| {

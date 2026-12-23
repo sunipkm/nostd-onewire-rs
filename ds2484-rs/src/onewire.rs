@@ -17,6 +17,11 @@ pub(crate) const ONEWIRE_READ_DATA_PTR: u8 = 0xe1;
 pub(crate) const ONEWIRE_SINGLE_BIT: u8 = 0x87;
 #[cfg(feature = "triplet-read")]
 pub(crate) const ONEWIRE_TRIPLET: u8 = 0x78;
+/// Direction-byte bit mask for `ONEWIRE_TRIPLET` (`0x78`): per DS2484/DS2482-100
+/// datasheet Table 9 ("Bit Allocation in the Direction Byte"), bit 7 (`V`) sets the
+/// write-slot value used on a `0`/`0` read discrepancy and bits 6:0 are don't-care.
+#[cfg(feature = "triplet-read")]
+pub(crate) const TRIPLET_DIR_BIT: u8 = 1 << 7;
 
 impl<I2C: I2c<SevenBitAddress>, D: DelayNs> OneWire for Ds2484<I2C, D> {
     type Status = DeviceStatus;
@@ -92,16 +97,19 @@ impl<I2C: I2c<SevenBitAddress>, D: DelayNs> OneWire for Ds2484<I2C, D> {
     }
 
     #[cfg(feature = "triplet-read")]
-    fn read_triplet(&mut self) -> OneWireResult<(bool, bool, bool), Self::BusError> {
+    fn read_triplet(
+        &mut self,
+        direction: bool,
+    ) -> OneWireResult<(bool, bool, bool), Self::BusError> {
         if self.reset {
             return Err(OneWireError::BusUninitialized);
         }
-        let direction = self.onewire_wait()?.branch_dir_taken();
+        // Ensure any prior 1-Wire command (e.g. SEARCH_ROM write_byte) has completed
+        // (1WB == 0); issuing 1-Wire Triplet while 1WB == 1 is NACKed and ignored.
+        self.onewire_wait()?;
+        let dir_byte = if direction { TRIPLET_DIR_BIT } else { 0x00 };
         self.i2c
-            .write(
-                self.addr,
-                &[ONEWIRE_TRIPLET, { if direction { 0xff } else { 0x0 } }],
-            )
+            .write(self.addr, &[ONEWIRE_TRIPLET, dir_byte])
             .map_err(Ds2484Error::from)?;
         Ok(self.onewire_wait().map(|v| {
             (
