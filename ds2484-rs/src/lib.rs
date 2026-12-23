@@ -289,6 +289,43 @@ mod test {
         i2c.done();
     }
 
+    #[test]
+    fn test_ds2484_custom_address() {
+        use crate::registers::{DEVICE_RST_CMD, DEVICE_STATUS_PTR, READ_PTR_CMD};
+        use crate::traits::Addressing;
+        extern crate std;
+        use super::*;
+        use embedded_hal_mock::eh1::delay::NoopDelay as DelayMock;
+        use embedded_hal_mock::eh1::i2c::{Mock as I2cMock, Transaction as I2cTransaction};
+
+        // 0x1b corresponds to DS2482-100 with AD1 = 1, AD0 = 1.
+        const CUSTOM_ADDR: u8 = 0x1b;
+
+        let mut i2c = I2cMock::new(&[
+            I2cTransaction::write(CUSTOM_ADDR, std::vec![DEVICE_RST_CMD]),
+            I2cTransaction::write_read(
+                CUSTOM_ADDR,
+                std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR],
+                std::vec![0x10], // Status.RST = 1
+            ),
+            I2cTransaction::write(CUSTOM_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+            I2cTransaction::read(CUSTOM_ADDR, std::vec![0x00]), // Status.1WB = 0
+            // Default DeviceConfiguration (0x00) written with upper-nibble complement (0xf0)
+            I2cTransaction::write(
+                CUSTOM_ADDR,
+                std::vec![DeviceConfiguration::WRITE_ADDR, 0xf0],
+            ),
+            I2cTransaction::read(CUSTOM_ADDR, std::vec![0x00]),
+        ]);
+
+        let delay = DelayMock::new();
+        let _ds2484 = Ds2484Builder::default()
+            .with_address(CUSTOM_ADDR)
+            .build(&mut i2c, delay)
+            .unwrap();
+        i2c.done();
+    }
+
     #[cfg(test)]
     mod async_tests {
         extern crate std;
@@ -432,6 +469,30 @@ mod test {
             .unwrap();
             block_on(OneWireAsync::set_strong_pullup(&mut ds2484, true)).unwrap();
             block_on(OneWireAsync::set_strong_pullup(&mut ds2484, false)).unwrap();
+            i2c.done();
+        }
+
+        #[test]
+        fn test_ds2484_custom_address_async() {
+            const CUSTOM_ADDR: u8 = 0x1b;
+            let mut i2c = I2cMock::new(&[
+                I2cTransaction::write(CUSTOM_ADDR, std::vec![DEVICE_RST_CMD]),
+                I2cTransaction::read(CUSTOM_ADDR, std::vec![0x10]),
+                I2cTransaction::write(CUSTOM_ADDR, std::vec![READ_PTR_CMD, DEVICE_STATUS_PTR]),
+                I2cTransaction::read(CUSTOM_ADDR, std::vec![0x00]),
+                I2cTransaction::write_read(
+                    CUSTOM_ADDR,
+                    std::vec![DeviceConfiguration::WRITE_ADDR, 0xf0],
+                    std::vec![0x00],
+                ),
+            ]);
+
+            let _ds2484 = block_on(
+                Ds2484Builder::default()
+                    .with_address(CUSTOM_ADDR)
+                    .build_async(AsyncI2cMock(&mut i2c), AsyncNoopDelay),
+            )
+            .unwrap();
             i2c.done();
         }
     }

@@ -13,6 +13,8 @@ use embedded_hal_async::{
 };
 use embedded_onewire::OneWireStatus;
 
+// Default 7-bit I2C address (DS2484 fixed; DS2482-100 AD1:AD0 = 00).
+pub(crate) const DEFAULT_I2C_ADDR: u8 = 0x18;
 pub(crate) const READ_PTR_CMD: u8 = 0xe1; // Set the read pointer
 pub(crate) const DEVICE_STATUS_PTR: u8 = 0xf0; // Device status register
 pub(crate) const DEVICE_RST_CMD: u8 = 0xf0; // Reset the device
@@ -32,6 +34,7 @@ pub struct Ds2484<I, D> {
 
 /// Builder for creating a [`Ds2484`] instance with custom configuration.
 pub struct Ds2484Builder {
+    pub(crate) addr: u8,
     pub(crate) retries: u8,
     pub(crate) config: DeviceConfiguration,
 }
@@ -39,6 +42,7 @@ pub struct Ds2484Builder {
 impl Default for Ds2484Builder {
     fn default() -> Self {
         Ds2484Builder {
+            addr: DEFAULT_I2C_ADDR,
             retries: 100,
             config: DeviceConfiguration::new(),
         }
@@ -46,6 +50,17 @@ impl Default for Ds2484Builder {
 }
 
 impl Ds2484Builder {
+    /// Sets the 7-bit I2C slave address for the device (defaults to `0x18`).
+    ///
+    /// While the DS2484 has a fixed 7-bit address of `0x18`, compatible devices
+    /// support pin-selectable addresses (e.g., DS2482-100 `AD1:AD0` selects
+    /// `0x18..=0x1b`, and DS2482-800 `AD2:AD0` selects `0x18..=0x1f`) or I2C
+    /// address translators.
+    pub fn with_address(mut self, addr: u8) -> Self {
+        self.addr = addr;
+        self
+    }
+
     /// Sets the retry count for the device.
     ///
     /// The retry count is used to determine how long
@@ -70,7 +85,7 @@ impl Ds2484Builder {
     ) -> Ds2484Result<Ds2484<I, D>, I::Error> {
         let mut dev = Ds2484 {
             i2c,
-            addr: 0x18,
+            addr: self.addr,
             delay,
             retries: self.retries,
             reset: false,
@@ -90,7 +105,7 @@ impl Ds2484Builder {
     ) -> Ds2484Result<Ds2484<I, D>, I::Error> {
         let mut dev = Ds2484 {
             i2c,
-            addr: 0x18,
+            addr: self.addr,
             delay,
             retries: self.retries,
             reset: false,
