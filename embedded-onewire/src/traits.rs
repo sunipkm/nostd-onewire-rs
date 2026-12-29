@@ -1,4 +1,4 @@
-use crate::OneWireResult;
+use crate::{OneWireError, OneWireResult};
 
 /// Trait describing the status of a 1-Wire bus.
 /// This trait is used to encapsulate the status of the bus after a reset operation.
@@ -136,15 +136,35 @@ pub trait OneWire {
     /// * `direction` - A boolean indicating the direction of the search. If true, the search is in the forward direction; if false, it is in the backward direction.
     ///
     /// # Returns
-    /// A result containing a tuple of two booleans:
-    /// * The first boolean indicates the id bit read from the bus.
-    /// * The second boolean indicates the complement bit read from the bus.
+    /// A result containing a tuple of three booleans:
+    /// * The first boolean indicates the ID bit (`SBR`) read from the bus.
+    /// * The second boolean indicates the complement bit (`TSB`) read from the bus.
+    /// * The third boolean indicates the search direction (`DIR`) written to the bus.
     ///
     /// # Errors
     /// This method returns an error if the triplet read operation is not implemented or if any other error occurs.
     #[cfg(feature = "triplet-read")]
     #[cfg_attr(docsrs, doc(cfg(feature = "triplet-read")))]
-    fn read_triplet(&mut self) -> OneWireResult<(bool, bool, bool), Self::BusError>;
+    fn read_triplet(
+        &mut self,
+        direction: bool,
+    ) -> OneWireResult<(bool, bool, bool), Self::BusError> {
+        let id_bit = self.read_bit()?;
+        let cmp_bit = self.read_bit()?;
+        // Per 1-Wire Search Algorithm (Maxim AN187):
+        // - (0, 1): all active devices have 0 at this bit -> select 0
+        // - (1, 0): all active devices have 1 at this bit -> select 1
+        // - (0, 0): discrepancy (both 0 and 1 present) -> select caller's `direction`
+        // - (1, 1): no devices responded (error case) -> hardware masters write 1
+        let dir = match (id_bit, cmp_bit) {
+            (false, true) => false,
+            (true, false) => true,
+            (false, false) => direction,
+            (true, true) => true,
+        };
+        self.write_bit(dir)?;
+        Ok((id_bit, cmp_bit, dir))
+    }
 
     /// Check if the 1-Wire bus is in overdrive mode.
     /// # Returns
@@ -157,4 +177,22 @@ pub trait OneWire {
     /// # Returns
     /// A result indicating the success or failure of the operation.
     fn set_overdrive_mode(&mut self, enable: bool) -> OneWireResult<(), Self::BusError>;
+
+    /// Arm or disable strong pull-up (`SPU`) power delivery on the 1-Wire bus.
+    ///
+    /// When `enable` is `true`, strong pull-up is armed so that it activates immediately
+    /// upon completion of the next [`OneWire::write_byte`] or [`OneWire::write_bit`] command
+    /// (for example, after [`OneWire::address`] and immediately before sending a temperature
+    /// conversion or EEPROM copy command to a parasitically powered device).
+    /// When `enable` is `false`, strong pull-up is deactivated.
+    ///
+    /// # Arguments
+    /// * `enable` - `true` to arm strong pull-up for the next write, `false` to disable it.
+    ///
+    /// # Errors
+    /// Returns [`OneWireError::Unimplemented`] if the bus master does not support strong pull-up,
+    /// or a bus error if communication with the master fails.
+    fn set_strong_pullup(&mut self, _enable: bool) -> OneWireResult<(), Self::BusError> {
+        Err(OneWireError::Unimplemented)
+    }
 }

@@ -126,12 +126,19 @@ impl<T: OneWire> OneWireSearch<'_, T> {
         // Search ROM command
         self.onewire.write_byte(self.cmd)?;
         let res = loop {
-            // Read the id_bit and the complement_bit using triplet if available
-            // and if this is not the first spin of the loop.
-            // If triplet is not implemented, fallback to reading bits, and let
-            // the write flag indicate if we need to write the direction bit later.
+            // Per Maxim AN187 ("1-Wire Search Algorithm"), if a 0/0 discrepancy occurs at
+            // 1-indexed bit `id_bit_num`:
+            // - before `last_discrepancy`: replay the previous pass's ROM bit,
+            // - at `last_discrepancy`: take the `1` branch to explore the remaining subtree,
+            // - after `last_discrepancy`: take the `0` branch first and record `last_zero`.
+            // Note: `read_triplet` ignores `search_dir` unless both read bits are 0.
+            let search_dir = if id_bit_num < self.last_discrepancy {
+                self.rom[idx] & rom_mask > 0
+            } else {
+                id_bit_num == self.last_discrepancy
+            };
             #[cfg(feature = "triplet-read")]
-            let (id_bit, complement_bit, dir) = { self.onewire.read_triplet()? };
+            let (id_bit, complement_bit, dir) = self.onewire.read_triplet(search_dir)?;
             #[cfg(not(feature = "triplet-read"))]
             let (id_bit, complement_bit) = {
                 let id_bit = self.onewire.read_bit()?;
@@ -146,32 +153,17 @@ impl<T: OneWire> OneWireSearch<'_, T> {
                 // The bits are different, use the id_bit
                 id_bit
             } else {
+                // Both bits are 0 (discrepancy): if we took the 0 branch, remember this bit
+                // position in `last_zero` so a subsequent search pass explores the 1 branch.
                 #[cfg(not(feature = "triplet-read"))]
-                {
-                    // Both bits are 0, use the direction from the ROM
-                    let idir = if id_bit_num < self.last_discrepancy {
-                        self.rom[idx] & rom_mask > 0
-                    } else {
-                        id_bit_num == self.last_discrepancy
-                    };
-                    if !idir {
-                        last_zero = id_bit_num;
-                        if last_zero < 9 {
-                            self.last_family_discrepancy = last_zero;
-                        }
+                let dir = search_dir;
+                if !dir {
+                    last_zero = id_bit_num;
+                    if last_zero < 9 {
+                        self.last_family_discrepancy = last_zero;
                     }
-                    idir
                 }
-                #[cfg(feature = "triplet-read")]
-                {
-                    if !dir {
-                        last_zero = id_bit_num;
-                        if last_zero < 9 {
-                            self.last_family_discrepancy = last_zero;
-                        }
-                    }
-                    dir
-                }
+                dir
             };
             if set {
                 self.rom[idx] |= rom_mask; // Set the bit in the ROM
@@ -221,5 +213,181 @@ impl<T: OneWire> OneWireSearch<'_, T> {
         let res = self.next()?;
         self.reset(); // Reset the search state after verification
         Ok(res == Some(rom))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test {
+    extern crate std;
+
+    use super::{OneWireSearch, OneWireSearchKind};
+    use crate::{OneWire, OneWireCrc, OneWireError, OneWireResult, OneWireStatus};
+    use std::vec::Vec;
+
+    pub(crate) struct SimStatus {
+        presence: bool,
+    }
+
+    impl OneWireStatus for SimStatus {
+        fn presence(&self) -> bool {
+            self.presence
+        }
+
+        fn shortcircuit(&self) -> bool {
+            false
+        }
+    }
+
+    /// Simulated multi-drop 1-Wire bus supporting `SEARCH_ROM` (`0xf0`).
+    pub(crate) struct SimSearchBus {
+        devices: Vec<u64>,
+        active: Vec<bool>,
+        in_search: bool,
+        cmd_bits_received: u8,
+        cmd_byte: u8,
+        bit_index: u8,
+        phase: u8,
+    }
+
+    impl SimSearchBus {
+        pub(crate) fn new(devices: Vec<u64>) -> Self {
+            let len = devices.len();
+            Self {
+                devices,
+                active: std::vec![false; len],
+                in_search: false,
+                cmd_bits_received: 0,
+                cmd_byte: 0,
+                bit_index: 0,
+                phase: 0,
+            }
+        }
+
+        pub(crate) fn make_rom(family: u8, serial: [u8; 6]) -> u64 {
+            let mut bytes = [0u8; 8];
+            bytes[0] = family;
+            bytes[1..7].copy_from_slice(&serial);
+            let mut crc = OneWireCrc::default();
+            for &b in &bytes[..7] {
+                crc.update(b);
+            }
+            bytes[7] = crc.value();
+            u64::from_le_bytes(bytes)
+        }
+    }
+
+    impl OneWire for SimSearchBus {
+        type Status = SimStatus;
+        type BusError = ();
+
+        fn reset(&mut self) -> OneWireResult<Self::Status, Self::BusError> {
+            let present = !self.devices.is_empty();
+            self.active.fill(true);
+            self.in_search = false;
+            self.cmd_bits_received = 0;
+            self.cmd_byte = 0;
+            self.bit_index = 0;
+            self.phase = 0;
+            Ok(SimStatus { presence: present })
+        }
+
+        fn write_byte(&mut self, byte: u8) -> OneWireResult<(), Self::BusError> {
+            for i in 0..8 {
+                self.write_bit((byte >> i) & 1 != 0)?;
+            }
+            Ok(())
+        }
+
+        fn read_byte(&mut self) -> OneWireResult<u8, Self::BusError> {
+            let mut out = 0u8;
+            for i in 0..8 {
+                if self.read_bit()? {
+                    out |= 1 << i;
+                }
+            }
+            Ok(out)
+        }
+
+        fn write_bit(&mut self, bit: bool) -> OneWireResult<(), Self::BusError> {
+            if !self.in_search {
+                if bit {
+                    self.cmd_byte |= 1 << self.cmd_bits_received;
+                }
+                self.cmd_bits_received += 1;
+                if self.cmd_bits_received == 8 && self.cmd_byte == 0xf0 {
+                    self.in_search = true;
+                    self.bit_index = 0;
+                    self.phase = 0;
+                }
+                return Ok(());
+            }
+            assert_eq!(self.phase, 2);
+            for (dev, active) in self.devices.iter().zip(self.active.iter_mut()) {
+                if *active {
+                    let dev_bit = ((*dev >> self.bit_index) & 1) != 0;
+                    if dev_bit != bit {
+                        *active = false;
+                    }
+                }
+            }
+            self.bit_index += 1;
+            self.phase = 0;
+            Ok(())
+        }
+
+        fn read_bit(&mut self) -> OneWireResult<bool, Self::BusError> {
+            assert!(self.in_search);
+            assert!(self.phase < 2);
+            // Wired-AND across all active devices: if any device pulls low (0), bus reads 0.
+            let mut bus_bit = true;
+            for (dev, &active) in self.devices.iter().zip(self.active.iter()) {
+                if active {
+                    let dev_bit = ((*dev >> self.bit_index) & 1) != 0;
+                    let slot_bit = if self.phase == 0 { dev_bit } else { !dev_bit };
+                    if !slot_bit {
+                        bus_bit = false;
+                    }
+                }
+            }
+            self.phase += 1;
+            Ok(bus_bit)
+        }
+
+        fn get_overdrive_mode(&mut self) -> bool {
+            false
+        }
+
+        fn set_overdrive_mode(&mut self, _enable: bool) -> OneWireResult<(), Self::BusError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_search_multiple_devices_with_conflicts() {
+        let rom1 = SimSearchBus::make_rom(0x28, [0x11, 0x22, 0x33, 0x44, 0x55, 0x01]);
+        let rom2 = SimSearchBus::make_rom(0x28, [0x11, 0x22, 0x33, 0x44, 0x55, 0x03]);
+        let rom3 = SimSearchBus::make_rom(0x10, [0xa5, 0x5a, 0x00, 0xff, 0x12, 0x34]);
+        let expected = std::vec![rom1, rom2, rom3];
+
+        let mut bus = SimSearchBus::new(expected.clone());
+        assert!(matches!(
+            bus.set_strong_pullup(true),
+            Err(OneWireError::Unimplemented)
+        ));
+        let mut search = OneWireSearch::new(&mut bus, OneWireSearchKind::Normal);
+
+        let mut found = Vec::new();
+        while let Some(rom) = search.next().unwrap() {
+            found.push(rom);
+        }
+
+        assert_eq!(found.len(), 3);
+        for &r in &expected {
+            assert!(found.contains(&r), "missing ROM {r:#018x}");
+        }
+
+        let absent = SimSearchBus::make_rom(0x28, [0x99, 0x88, 0x77, 0x66, 0x55, 0x44]);
+        assert!(search.verify(rom2).unwrap());
+        assert!(!search.verify(absent).unwrap());
     }
 }
